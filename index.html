@@ -41,6 +41,11 @@
   nav { display:flex; gap:6px; flex-wrap:wrap; margin-bottom:16px; }
   nav button[aria-current=true] { background:#22352b; color:#fff; }
   @media print { header,nav,.aviso,button,.so-ecra { display:none !important; } body { background:#fff; } button.cel { display:inline !important; border:0; } }
+  dialog.pergunta { border:1px solid var(--linha); border-radius:12px; padding:20px; max-width:380px; font:inherit; }
+  dialog.pergunta::backdrop { background:rgba(0,0,0,.45); }
+  dialog.pergunta p { margin:0 0 16px; white-space:pre-line; font-size:17px; }
+  dialog.pergunta div { display:flex; gap:10px; justify-content:flex-end; }
+  dialog.pergunta button { padding:8px 16px; }
 </style>
 </head>
 <body>
@@ -132,7 +137,7 @@ function vistaDe(e, como){
 
 async function gravar(acao){
   try { await acao(); if(!online) guardarLocal(); await carregar(); desenhar(); }
-  catch(e){ aviso = ""; alert("Não foi possível guardar: " + e.message); await carregar(); desenhar(); }
+  catch(e){ aviso = ""; avisar("Não foi possível guardar: " + e.message); await carregar(); desenhar(); }
 }
 
 /* ---------- quotas ---------- */
@@ -589,11 +594,24 @@ async function apagar(id){
   anotar("Apagado", estado.movimentos.find(m=>m.id===id), null);
   estado.movimentos = estado.movimentos.filter(m=>m.id!==id);
 }
-function marcarMes(id, m){
+// Perguntas e avisos aparecem dentro da app, não no balão do navegador.
+function perguntar(texto, sim="Sim", nao="Cancelar"){
+  return new Promise(resolve => {
+    const d = document.createElement("dialog");
+    d.className = "pergunta";
+    d.innerHTML = `<p>${esc(texto)}</p><div>${nao ? `<button value="nao">${esc(nao)}</button>` : ""}<button class="p" value="sim">${esc(sim)}</button></div>`;
+    d.addEventListener("click", ev => { ev.stopPropagation(); const b = ev.target.closest("button"); if(b) d.close(b.value); });
+    d.addEventListener("close", () => { d.remove(); resolve(d.returnValue === "sim"); });
+    document.body.append(d);
+    d.showModal();
+  });
+}
+const avisar = texto => perguntar(texto, "OK", "");
+async function marcarMes(id, m){
   const f = visao.fracoes.find(x=>x.id===id), mes = chaveMes(ano,m), nome = `${f.nome}, ${MESES[m]} ${ano}`;
   const meus = estado.movimentos.filter(x => x.fracao===id && x.mes===mes && x.descricao==="Marcado à mão");
   if(meus.length){
-    if(!confirm(`Desfazer o pagamento de ${nome}?`)) return;
+    if(!await perguntar(`Desfazer o pagamento de ${nome}?`, "Sim, desfazer")) return;
     aviso = `Desfeito: ${nome}.`;
     return gravar(async () => {
       for(const x of meus) await apagar(x.id);
@@ -605,7 +623,7 @@ function marcarMes(id, m){
   }
   const valor = (cent(quota(f,ano)) - Math.min(cent((f.meses||{})[mes]), cent(quota(f,ano))))/100;
   // um toque sem querer não pode mudar as contas
-  if(!confirm(`Marcar como PAGO: ${nome}, ${eur(valor)}?\n\nSe não recebeste este dinheiro, carrega em Cancelar.`)) return;
+  if(!await perguntar(`Marcar como PAGO: ${nome}, ${eur(valor)}?\n\nSe não recebeste este dinheiro, carrega em Cancelar.`, "Sim, está pago")) return;
   aviso = `Marcado como pago: ${nome}, ${eur(valor)}. Se esse dinheiro também vier no extrato, não o registes outra vez.`;
   gravar(() => juntar([{data:new Date().toLocaleDateString("sv"), valor, descricao:"Marcado à mão", nota:"", categoria:"Quota", fracao:id, mes, chave:"manual|"+novoId()}]));
 }
@@ -649,7 +667,7 @@ document.addEventListener("click", async ev => {
   }
   else if(b.hasAttribute("data-emendar")){
     const data = tr.querySelector("[data-data]").value, v = Math.abs(lerNumero(tr.querySelector("[data-valor]").value));
-    if(!data || !v) return alert("Falta a data ou o valor.");
+    if(!data || !v) return avisar("Falta a data ou o valor.");
     const sinal = estado.movimentos.find(m=>m.id===idLinha).valor < 0 ? -1 : 1;
     const dados = { data, valor:sinal*v, ...lerLinha(tr) };
     aviso = `Emendado: ${dados.categoria||"Por classificar"}, ${eur(v)}.`;
@@ -671,7 +689,7 @@ document.addEventListener("click", async ev => {
     const linhas = [...document.querySelectorAll("tr[data-fr]")].map(t => ({
       id:t.dataset.fr, q:t.querySelector("[data-quota]").value.trim(), titular:t.querySelector("[data-titular]").value.trim() }));
     const saldo = lerNumero($("#saldo0").value || "0");
-    if(Number.isNaN(saldo) || linhas.some(l => l.q && !(lerNumero(l.q) >= 0))) return alert("Há um valor que não consigo ler.");
+    if(Number.isNaN(saldo) || linhas.some(l => l.q && !(lerNumero(l.q) >= 0))) return avisar("Há um valor que não consigo ler.");
     gravar(async () => {
       for(const l of linhas){
         const f = estado.fracoes.find(x=>x.id===l.id), quotas = {...f.quotas};
@@ -684,7 +702,7 @@ document.addEventListener("click", async ev => {
     });
   }
   else if(b.dataset.tirar){
-    if(confirm("Tirar o acesso a "+b.dataset.tirar+"?")) gravar(async () => ok(await sb.from("acessos").delete().eq("email",b.dataset.tirar)));
+    perguntar("Tirar o acesso a "+b.dataset.tirar+"?", "Sim, tirar").then(sim => { if(sim) gravar(async () => ok(await sb.from("acessos").delete().eq("email",b.dataset.tirar))); });
   }
   else if(b.id === "usarCopia"){
     const nova = copiaLida; copiaLida = null; aviso = "Cópia carregada.";
@@ -694,7 +712,7 @@ document.addEventListener("click", async ev => {
   else if(b.id === "senha"){
     const p = prompt("Nova palavra-passe (pelo menos 8 caracteres):"); if(!p) return;
     const {error} = await sb.auth.updateUser({password:p});
-    alert(error ? "Não foi possível: "+error.message : "Palavra-passe mudada.");
+    avisar(error ? "Não foi possível: "+error.message : "Palavra-passe mudada.");
   }
 });
 
@@ -705,12 +723,12 @@ document.addEventListener("change", async ev => {
   else if(t.id === "forma"){ forma = t.value; desenhar(); }
   else if(t.id === "copia" && t.files[0]){
     try { copiaLida = lerCopia(await t.files[0].text()); aviso = ""; desenhar(); }
-    catch(e){ alert("Não consegui abrir a cópia: " + e.message); }
+    catch(e){ avisar("Não consegui abrir a cópia: " + e.message); }
   }
   else if(t.dataset.col){ importacao.col[t.dataset.col] = +t.value; desenhar(); }
   else if(t.id === "ficheiro" && t.files[0]){
     try { await abrirFicheiro(t.files[0]); desenhar(); }
-    catch(e){ alert("Não consegui ler o ficheiro: " + e.message); }
+    catch(e){ avisar("Não consegui ler o ficheiro: " + e.message); }
   }
 });
 
@@ -739,14 +757,14 @@ document.addEventListener("submit", async ev => {
   ev.preventDefault();
   const d = Object.fromEntries(new FormData(ev.target));
   if(ev.target.id === "novo"){
-    const v = Math.abs(lerNumero(d.valor)); if(!v) return alert("Não consigo ler o valor.");
+    const v = Math.abs(lerNumero(d.valor)); if(!v) return avisar("Não consigo ler o valor.");
     const quota = d.tipo.startsWith("q:"), categoria = quota ? "Quota" : d.tipo.slice(2);
     const sinal = CATEGORIAS.includes(categoria) ? -1 : 1;
     // uma despesa de vários meses é repartida em partes iguais, uma por mês
     const meses = [];
     const de = d.mes || d.ate, ate = sinal < 0 && d.ate ? d.ate : de;
     if(de){
-      if(ate < de) return alert("O mês em Até tem de ser depois do primeiro.");
+      if(ate < de) return avisar("O mês em Até tem de ser depois do primeiro.");
       for(let [a,m] = de.split("-").map(Number); chaveMes(a,m-1) <= ate; m === 12 ? (a++, m=1) : m++) meses.push(chaveMes(a,m-1));
     } else meses.push("");
     const total = cent(v), parte = Math.floor(total / meses.length);
@@ -771,8 +789,8 @@ document.addEventListener("submit", async ev => {
     aviso = "Cópia guardada na pasta Transferências. Envia-a ao novo administrador."; desenhar();
   } else if(ev.target.id === "novoAdmin"){
     const email = d.email.trim().toLowerCase(), eu = (await sb.auth.getUser()).data.user.email.toLowerCase();
-    if(email === eu) return alert("Esse é o teu email.");
-    if(!confirm(`Passar a administração a ${email}? Deixas de poder alterar as contas.`)) return;
+    if(email === eu) return avisar("Esse é o teu email.");
+    if(!await perguntar(`Passar a administração a ${email}? Deixas de poder alterar as contas.`, "Sim, passar")) return;
     const minha = estado.acessos.find(a=>a.email===eu)?.fracao;
     try {
       ok(await sb.from("config").update({administrador:d.nome.trim()}).eq("id",1));
@@ -781,12 +799,12 @@ document.addEventListener("submit", async ev => {
       if(minha) ok(await sb.from("acessos").update({papel:"proprietario"}).eq("email",eu));
       else ok(await sb.from("acessos").delete().eq("email",eu));
       location.reload();
-    } catch(e){ alert("Não foi possível: " + e.message); }
+    } catch(e){ avisar("Não foi possível: " + e.message); }
   } else if(ev.target.id === "acesso"){
     gravar(async () => ok(await sb.from("acessos").upsert({email:d.email.trim().toLowerCase(), papel:d.papel, fracao:d.fracao})));
   } else if(ev.target.id === "entrar"){
     const {error} = await sb.auth.signInWithPassword({email:d.email, password:d.senha});
-    if(error) return alert("Email ou palavra-passe errados.");
+    if(error) return avisar("Email ou palavra-passe errados.");
     await carregar(); desenhar();
   }
 });
