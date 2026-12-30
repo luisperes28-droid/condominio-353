@@ -31,7 +31,8 @@
   /* meses pagos a verde cheio, em falta a vermelho cheio */
   button.cel { min-width:34px; font-size:18px; font-weight:700; line-height:1.3; }
   button.cel.pago, td.m.pago:not(:has(button)) { background:var(--verde); border-color:var(--verde); color:#fff; }
-  button.cel.falta, td.m.falta:not(:has(button)) { background:var(--verm); border-color:var(--verm); color:#fff; }
+  button.cel.falta, td.m.falta:not(:has(button)) { background:#fff; color:#c4807a; font-weight:400; font-size:14px; }
+  button.cel.falta { border-color:var(--linha); }
   button.cel.parte, td.m.parte:not(:has(button)) { background:var(--ambar); border-color:var(--ambar); color:#fff; }
   td.m.pago:not(:has(button)), td.m.falta:not(:has(button)), td.m.parte:not(:has(button)) { font-size:18px; font-weight:700; border:2px solid #fff; }
   button.cel, td.m { -webkit-print-color-adjust:exact; print-color-adjust:exact; }
