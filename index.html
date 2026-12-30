@@ -593,6 +593,7 @@ function marcarMes(id, m){
   const f = visao.fracoes.find(x=>x.id===id), mes = chaveMes(ano,m), nome = `${f.nome}, ${MESES[m]} ${ano}`;
   const meus = estado.movimentos.filter(x => x.fracao===id && x.mes===mes && x.descricao==="Marcado à mão");
   if(meus.length){
+    if(!confirm(`Desfazer o pagamento de ${nome}?`)) return;
     aviso = `Desfeito: ${nome}.`;
     return gravar(async () => {
       for(const x of meus) await apagar(x.id);
@@ -603,6 +604,8 @@ function marcarMes(id, m){
     return desenhar();
   }
   const valor = (cent(quota(f,ano)) - Math.min(cent((f.meses||{})[mes]), cent(quota(f,ano))))/100;
+  // um toque sem querer não pode mudar as contas
+  if(!confirm(`Marcar como PAGO: ${nome}, ${eur(valor)}?\n\nSe não recebeste este dinheiro, carrega em Cancelar.`)) return;
   aviso = `Marcado como pago: ${nome}, ${eur(valor)}. Se esse dinheiro também vier no extrato, não o registes outra vez.`;
   gravar(() => juntar([{data:new Date().toLocaleDateString("sv"), valor, descricao:"Marcado à mão", nota:"", categoria:"Quota", fracao:id, mes, chave:"manual|"+novoId()}]));
 }
