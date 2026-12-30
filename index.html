@@ -1,0 +1,800 @@
+<!doctype html>
+<html lang="pt-PT">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Contas do Condomínio</title>
+<style>
+  :root { --verde:#1c6b45; --verm:#a8322a; --ambar:#8a5a00; --linha:#d8dcd6; --fundo:#f5f6f3; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:16px/1.45 system-ui,"Segoe UI",sans-serif; background:var(--fundo); color:#1d211e; }
+  header { background:#22352b; color:#fff; padding:14px 16px; display:flex; gap:12px; flex-wrap:wrap; align-items:center; }
+  header h1 { font-size:1.15rem; margin:0; margin-right:auto; }
+  main { max-width:1000px; margin:0 auto; padding:16px; }
+  section { background:#fff; border:1px solid var(--linha); border-radius:8px; padding:16px; margin-bottom:16px; }
+  h2 { font-size:1.05rem; margin:0 0 10px; }
+  .cartoes { display:flex; gap:12px; flex-wrap:wrap; margin-bottom:16px; }
+  .cartoes div { background:#fff; border:1px solid var(--linha); border-radius:8px; padding:12px 16px; flex:1 1 180px; }
+  .cartoes b { display:block; font-size:1.4rem; }
+  .rolar { overflow-x:auto; }
+  table { border-collapse:collapse; width:100%; font-size:.93rem; }
+  th,td { border-bottom:1px solid var(--linha); padding:7px 6px; text-align:left; vertical-align:top; }
+  .n { text-align:right; white-space:nowrap; }
+  .m { text-align:center; }
+  .pago { color:var(--verde); } .falta { color:var(--verm); } .parte { color:var(--ambar); }
+  input,select,button { font:inherit; padding:7px 9px; border:1px solid #b9c0b8; border-radius:6px; background:#fff; color:#1d211e; max-width:100%; }
+  button { cursor:pointer; }
+  button.p { background:var(--verde); border-color:var(--verde); color:#fff; }
+  button[data-emendar]:disabled { background:#fff; color:var(--verde); cursor:default; }
+  .linha { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin:8px 0; }
+  button.cel { border:1px solid var(--linha); min-width:30px; padding:3px 6px; color:inherit; }
+  button.cel.pago { color:var(--verde); } button.cel.falta { color:var(--verm); } button.cel.parte { color:var(--ambar); }
+  .nota { color:#5b645d; font-size:.9rem; }
+  .aviso { background:#fff4d6; border:1px solid #e6cf8a; border-radius:8px; padding:10px 14px; margin-bottom:16px; }
+  nav { display:flex; gap:6px; flex-wrap:wrap; margin-bottom:16px; }
+  nav button[aria-current=true] { background:#22352b; color:#fff; }
+  @media print { header,nav,.aviso,button,.so-ecra { display:none !important; } body { background:#fff; } button.cel { display:inline !important; border:0; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Contas do Condomínio</h1>
+  <span id="topo"></span>
+</header>
+<main id="app">A abrir…</main>
+
+<script src="config.js"></script>
+<script>
+"use strict";
+const INICIO = 2026;
+const MESES = ["Jan","Fev","Mar","Abr","Mai","Jun","Jul","Ago","Set","Out","Nov","Dez"];
+const CATEGORIAS = ["Eletricidade","Água","Limpeza","Seguro","Obras e reparações","Banco","Administração","Outra despesa"];
+const FRACOES = [["talho","Talho"],["cafe","Café"],["1d","1.º Dto"],["1e","1.º Esq"],["2d","2.º Dto"],["2e","2.º Esq"],["3d","3.º Dto"],["3e","3.º Esq"]];
+const online = !!(window.CONFIG && CONFIG.url && CONFIG.chave);
+
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const eur = v => Number(v||0).toLocaleString("pt-PT",{style:"currency",currency:"EUR"});
+const cent = v => Math.round(Number(v||0)*100);
+const dataPT = d => d.split("-").reverse().join("/");
+const hoje = new Date();
+
+let sb = null, estado = null, visao = null, separador = "resumo";
+let ano = Math.max(INICIO, hoje.getFullYear());
+let verComo = "admin";   // só no modo de experiência
+let importacao = null;
+let aviso = "";
+const abertos = {};
+let copiaLida = null;
+let reciboDe = null, forma = "Transferência bancária";
+
+/* ---------- dados ---------- */
+const vazio = () => ({ saldoInicial:0, movimentos:[], acessos:[], historico:[],
+  fracoes: FRACOES.map(([id,nome]) => ({id,nome,quotas:{2026:15}})), condominio:{...window.DADOS_LOCAIS} });
+
+function guardarLocal(){ localStorage.setItem("condominio", JSON.stringify(estado)); }
+function ok(r){ if(r.error) throw new Error(r.error.message); return r.data; }
+
+async function carregar(){
+  if(!online){
+    try { estado = JSON.parse(localStorage.getItem("condominio")) || vazio(); }
+    catch { estado = vazio(); }
+    visao = vistaDe(estado, verComo);
+    return;
+  }
+  visao = ok(await sb.rpc("ver_contas"));
+  if(!visao || visao.papel !== "admin"){ estado = null; return; }
+  const [f,m,c,a] = await Promise.all([
+    sb.from("fracoes").select("*").order("ordem"),
+    lerMovimentos(),
+    sb.from("config").select("*").single(),
+    sb.from("acessos").select("*").order("email")]);
+  const cfg = ok(c);
+  estado = { fracoes:ok(f), movimentos:m, saldoInicial:Number(cfg.saldo_inicial), condominio:cfg,
+             acessos:ok(a) };
+}
+// O Supabase devolve no máximo 1000 linhas de cada vez.
+async function lerMovimentos(){
+  const tudo = [];
+  for(let i=0;;i+=1000){
+    const p = ok(await sb.from("movimentos").select("*").order("data",{ascending:false}).order("id").range(i,i+999));
+    tudo.push(...p.map(x => ({...x, valor:Number(x.valor)})));
+    if(p.length < 1000) return tudo;
+  }
+}
+
+// Reproduz no navegador o que a função ver_contas() faz no servidor.
+function vistaDe(e, como){
+  const [papel, fracao] = como.split(":");
+  const movs = e.movimentos.filter(m => m.data >= INICIO+"-01-01");
+  return {
+    papel, fracao,
+    saldo: (cent(e.saldoInicial) + movs.reduce((s,m)=>s+cent(m.valor),0))/100,
+    fracoes: e.fracoes.map(f => ({
+      id:f.id, nome:f.nome, quotas:f.quotas,
+      pago: movs.filter(m=>m.fracao===f.id && m.categoria==="Quota").reduce((s,m)=>s+cent(m.valor),0)/100,
+      meses: somaMeses(movs.filter(m=>m.fracao===f.id && m.categoria==="Quota")) })),
+    historico: [...(e.historico||[])].reverse().slice(0,200),
+    saldoInicial: e.saldoInicial,
+    porAno: [...new Set(movs.map(m=>m.data.slice(0,4)))].map(a => { const l = movs.filter(m=>m.data.startsWith(a));
+      return {ano:+a, entrou:l.filter(m=>m.valor>0).reduce((s,m)=>s+cent(m.valor),0)/100, saiu:-l.filter(m=>m.valor<0).reduce((s,m)=>s+cent(m.valor),0)/100}; }),
+    despesas: movs.filter(m=>m.valor<0).sort((a,b)=>b.data.localeCompare(a.data))
+      .map(({data,valor,categoria,nota,mes}) => ({data,valor,categoria,nota,mes}))
+  };
+}
+
+async function gravar(acao){
+  try { await acao(); if(!online) guardarLocal(); await carregar(); desenhar(); }
+  catch(e){ aviso = ""; alert("Não foi possível guardar: " + e.message); await carregar(); desenhar(); }
+}
+
+/* ---------- quotas ---------- */
+// Um ano sem quota própria usa a do ano anterior, até ser mudada em Definições.
+function quota(f, a){
+  for(let x=a; x>=INICIO; x--) if(f.quotas[x] !== undefined) return f.quotas[x];
+  return 0;
+}
+// O dinheiro pago cobre primeiro os meses mais antigos, a partir de janeiro de 2026.
+function situacao(f, anoVisto){
+  const marcados = f.meses || {};
+  let resto = cent(f.pago) - Object.values(marcados).reduce((s,v)=>s+cent(v),0), divida = 0, devido = 0;
+  const meses = [];
+  const ultimo = Math.max(anoVisto, hoje.getFullYear());
+  for(let a=INICIO; a<=ultimo; a++){
+    for(let m=0; m<12; m++){
+      const q = cent(quota(f,a));
+      const vencido = a < hoje.getFullYear() || (a === hoje.getFullYear() && m <= hoje.getMonth());
+      const marcado = cent(marcados[chaveMes(a,m)]), direto = Math.min(marcado, q);
+      resto += marcado - direto;
+      const extra = Math.min(resto, q - direto); resto -= extra;
+      const coberto = direto + extra;
+      if(vencido){ devido += q; divida += q - coberto; }
+      if(a === anoVisto){
+        meses.push(!q ? "-" : coberto === q ? "pago" : coberto > 0 ? "parte" : vencido ? "falta" : "futuro");
+      }
+    }
+  }
+  return { meses, divida:divida/100, credito:Math.max(0, cent(f.pago)-(devido-divida))/100 };
+}
+
+const chaveMes = (a,m) => `${a}-${String(m+1).padStart(2,"0")}`;
+function somaMeses(movs){
+  const r = {};
+  movs.forEach(m => { if(m.mes) r[m.mes] = (cent(r[m.mes]) + cent(m.valor))/100; });
+  return r;
+}
+
+const NOMES_MESES = ["Janeiro","Fevereiro","Março","Abril","Maio","Junho","Julho","Agosto","Setembro","Outubro","Novembro","Dezembro"];
+const nomeDoMes = mes => mes ? `${NOMES_MESES[+mes.slice(5)-1]} ${mes.slice(0,4)}` : "";
+function opcoesMes(atual){
+  let h = `<option value="">— sem mês —</option>`;
+  for(let a=INICIO; a<=Math.max(INICIO,hoje.getFullYear())+1; a++) NOMES_MESES.forEach((n,i) =>
+    h += `<option value="${chaveMes(a,i)}" ${chaveMes(a,i)===atual?"selected":""}>${n} ${a}</option>`);
+  return h;
+}
+
+/* ---------- ecrãs ---------- */
+function desenhar(){
+  topo();
+  if(!visao){ $("#app").innerHTML = `<section>Este email ainda não tem acesso. Fala com o administrador.</section>`; return; }
+  const admin = visao.papel === "admin";
+  if(!admin) separador = "resumo";
+  const tabs = admin ? [["resumo","Resumo"],["tratar",`Por tratar (${porTratar().length})`],["movimentos","Movimentos"],["importar","Importar extrato"],["definicoes","Definições"]] : [];
+  $("#app").innerHTML =
+    (online ? "" : `<div class="aviso">Modo de experiência: o que escreveres fica só neste navegador e ainda ninguém mais vê.</div>`) +
+    (tabs.length ? `<nav>${tabs.map(([k,t])=>`<button data-sep="${k}" aria-current="${k===separador}">${t}</button>`).join("")}</nav>` : "") +
+    ({resumo, tratar, movimentos, importar, definicoes, recibo}[separador])();
+}
+
+function topo(){
+  let h = "";
+  if(!online && estado){
+    const op = (v,t) => `<option value="${v}" ${v===verComo?"selected":""}>${esc(t)}</option>`;
+    h = `Ver como <select id="verComo">${op("admin","Administrador")}${estado.fracoes.map(f =>
+      op("proprietario:"+f.id,"Proprietário · "+f.nome)).join("")}</select>`;
+  } else if(online && visao !== undefined){
+    h = `<b>Entraste como ${visao?.papel==="admin"?"Administrador":"Proprietário"}</b> <button id="senha">Mudar palavra-passe</button> <button id="sair">Sair</button>`;
+  }
+  $("#topo").innerHTML = h;
+}
+
+function resumo(){
+  const linhas = visao.fracoes.map(f => ({f, s:situacao(f, ano)}));
+  const emFalta = linhas.reduce((t,l)=>t+l.s.divida,0);
+  const semQuota = visao.fracoes.some(f => !cent(quota(f,ano)));
+  const recebido = visao.fracoes.reduce((t,f)=>t+Number(f.pago),0);
+  const simbolo = {pago:"✔",parte:"◐",falta:"✘",futuro:"·","-":""};
+  const nomeMes = {pago:"pago",parte:"pago em parte",falta:"em falta",futuro:"ainda não venceu","-":"sem quota"};
+  const anos = []; for(let a=INICIO; a<=Math.max(INICIO,hoje.getFullYear())+1; a++) anos.push(a);
+  const doAno = visao.despesas.filter(d => d.data.startsWith(String(ano)));
+  const porCat = {};
+  doAno.forEach(d => { const c = d.categoria || "Por classificar"; porCat[c] = (porCat[c]||0) - cent(d.valor); });
+
+  return `
+  <div class="linha">
+    <label>Ano <select id="ano">${anos.map(a=>`<option ${a===ano?"selected":""}>${a}</option>`).join("")}</select></label>
+    <button id="imprimir">Imprimir contas</button>
+  </div>
+  ${semQuota ? `<div class="aviso">Há frações sem quota definida para ${ano}${visao.papel==="admin"?" (em Definições)":""}. Sem a quota não dá para saber o que está em falta.</div>` : ""}
+  <div class="cartoes">
+    <div>Saldo na conta<b>${eur(visao.saldo)}</b></div>
+    <div>Quotas em falta<b class="${emFalta?"falta":"pago"}">${eur(emFalta)}</b></div>
+    <div>Mínimo para o fundo de reserva<b>${eur(recebido*0.1)}</b><span class="nota">10% das quotas recebidas desde ${INICIO}</span></div>
+  </div>
+  <section><h2>Quotas de ${ano}</h2>
+    ${visao.papel==="admin" ? `<p><b>Recebeste uma quota? Carrega no mês.</b> Carrega outra vez para desfazer.</p>${aviso ? `<p class="pago" role="status">${esc(aviso)}</p>` : ""}` : ""}<div class="rolar"><table>
+    <tr><th>Fração</th><th class="n">Quota</th>${MESES.map(m=>`<th class="m">${m}</th>`).join("")}<th class="n">Em falta</th><th class="n">Adiantado</th></tr>
+    ${linhas.map(({f,s}) => `<tr><td>${esc(f.nome)}</td><td class="n">${quota(f,ano)?eur(quota(f,ano)):"—"}</td>
+      ${s.meses.map((e,i)=>`<td class="m ${e}" title="${MESES[i]}: ${nomeMes[e]}" aria-label="${MESES[i]}: ${nomeMes[e]}">${visao.papel==="admin" && e!=="-" ? `<button class="cel ${e}" data-fracao="${f.id}" data-mes="${i}" aria-label="${esc(f.nome)}, ${MESES[i]}: ${nomeMes[e]}">${simbolo[e]}</button>` : simbolo[e]}</td>`).join("")}
+      <td class="n ${s.divida?"falta":""}">${eur(s.divida)}</td><td class="n">${s.credito?eur(s.credito):""}</td></tr>`).join("")}
+  </table></div><p class="nota">✔ pago · ◐ pago em parte · ✘ em falta · “·” ainda não venceu. O valor em falta conta todos os meses desde janeiro de ${INICIO} até hoje.</p></section>
+  ${visao.papel === "admin" ? registar() : ""}
+  ${visao.papel==="admin" ? `<section>${fechado("sec-entradas", `Entradas de ${ano}`, entradas())}</section>` : ""}
+  <section>${fechado("sec-despesas", `Despesas de ${ano}`, despesas(doAno, porCat))}
+  </section>${anoAAno()}${historico()}`;
+}
+
+// O administrador emenda ali mesmo. O valor e a data do que vem do banco não mudam.
+function listaAdmin(entradas, filtro){
+  const l = estado.movimentos.filter(m => (entradas ? m.valor > 0 : m.valor < 0) && m.data.startsWith(String(ano)) && (!filtro || filtro(m))).sort((a,b)=>b.data.localeCompare(a.data));
+  if(!l.length) return `<p class="nota">Ainda não há nada registado.</p>`;
+  return `<p><b>Já está tudo guardado.</b> Para emendar, muda o que está escrito e carrega em Guardar.</p><div class="rolar"><table>
+  <tr><th>Data</th><th>O que é</th><th>Mês</th><th>Nota (todos veem)</th><th>Valor (€)</th><th></th></tr>
+  ${l.map(m => { const fixo = m.descricao === "Escrito à mão" || m.descricao === "Marcado à mão" ? "" : "disabled";
+    return `<tr data-mov="${esc(m.id)}"><td><input type="date" data-data value="${m.data}" min="${INICIO}-01-01" aria-label="Data" ${fixo}></td>
+    <td>${escolha(m)}</td>
+    <td><select data-ref aria-label="Mês a que se refere">${opcoesMes(m.mes)}</select></td>
+    <td><input data-nota value="${esc(m.nota)}" aria-label="Nota"></td>
+    <td><input data-valor size="7" inputmode="decimal" value="${Math.abs(m.valor).toFixed(2).replace(".",",")}" aria-label="Valor" ${fixo}></td>
+    <td><button class="p" data-emendar disabled>Guardado ✔</button> <button data-apagar>Apagar</button>${m.categoria==="Quota" ? ` <button data-recibo>Recibo</button>` : ""}</td></tr>`; }).join("")}
+  </table></div>`;
+}
+// Que meses cada pagamento cobre: primeiro os marcados à mão, depois os restantes por data.
+function mesesDoPagamento(alvo){
+  const f = estado.fracoes.find(x=>x.id===alvo.fracao);
+  const movs = estado.movimentos.filter(m => m.fracao===alvo.fracao && m.categoria==="Quota" && m.data >= INICIO+"-01-01")
+    .sort((a,b) => (b.mes?1:0)-(a.mes?1:0) || a.data.localeCompare(b.data) || String(a.id).localeCompare(String(b.id)));
+  const pago = {}, partes = [];
+  for(const m of movs){
+    let resto = cent(m.valor);
+    const cobrir = (a,i) => {
+      const k = chaveMes(a,i), q = cent(quota(f,a)), usar = Math.min(resto, q - (pago[k]||0));
+      if(usar <= 0) return;
+      pago[k] = (pago[k]||0) + usar; resto -= usar;
+      if(m === alvo) partes.push(`${MESES[i]} ${a}${usar < q ? " (em parte)" : ""}`);
+    };
+    if(m.mes){ const [a,i] = m.mes.split("-").map(Number); cobrir(a,i-1); }
+    for(let a=INICIO; a<=hoje.getFullYear()+5 && resto>0; a++) for(let i=0;i<12;i++) cobrir(a,i);
+    if(m === alvo && resto > 0) partes.push(`${eur(resto/100)} adiantados`);
+  }
+  return partes;
+}
+function recibo(){
+  const m = estado.movimentos.find(x=>x.id===reciboDe);
+  if(!m) return `<section>Esse pagamento já não existe.</section>`;
+  const f = estado.fracoes.find(x=>x.id===m.fracao), c = estado.condominio || {};
+  return `<section class="so-ecra"><h2>Dados para o recibo (só precisas de os escrever uma vez)</h2>
+    <form id="dadosCond" class="linha">
+      <label>Nome de quem pagou <input name="titular" size="24" value="${esc(f.titular)}"></label>
+      <label>Condomínio (morada) <input name="nome" size="34" value="${esc(c.nome)}"></label>
+      <label>NIF <input name="nif" size="11" value="${esc(c.nif)}"></label>
+      <label>Administrador <input name="administrador" size="24" value="${esc(c.administrador)}"></label>
+      <button class="p">Guardar dados</button>
+    </form>
+    <div class="linha"><label>Pago por <select id="forma">${["Transferência bancária","Dinheiro","Cheque"].map(x=>`<option ${x===forma?"selected":""}>${x}</option>`).join("")}</select></label>
+      <button class="p" id="imprimir">Imprimir ou guardar em PDF</button> <button data-sep="resumo">Voltar</button></div>
+  </section>
+  <section class="recibo">
+    <h2>Recibo de quota n.º ${m.recibo}/${m.data.slice(0,4)}</h2>
+    <p>Condomínio: <b>${esc(c.nome) || "________________________"}</b><br>NIF: <b>${esc(c.nif) || "______________"}</b></p>
+    <p>Recebi de <b>${esc(f.titular) || "________________________"}</b>, fração <b>${esc(f.nome)}</b>, a quantia de <b>${eur(m.valor)}</b>, referente a quotas de condomínio de: <b>${mesesDoPagamento(m).join(", ")}</b>.</p>
+    <p>Data do pagamento: ${dataPT(m.data)}<br>Forma de pagamento: ${esc(forma)}</p>
+    <p style="margin-top:48px">_______________________________<br>${esc(c.administrador) || "O administrador"}${c.administrador ? ", administrador" : ""}</p>
+  </section>`;
+}
+// No Resumo há uma linha por fração; abre-se só a que se quer ver.
+function entradas(){
+  const l = estado.movimentos.filter(m => m.valor > 0 && m.data.startsWith(String(ano)));
+  if(!l.length) return `<p class="nota">Ainda não há nada registado.</p>`;
+  const nome = m => estado.fracoes.find(f=>f.id===m.fracao)?.nome || m.categoria || "Por classificar";
+  const ordem = m => { const i = estado.fracoes.findIndex(f=>f.id===m.fracao); return i < 0 ? 99 : i; };
+  const grupos = [...new Set([...l].sort((a,b)=>ordem(a)-ordem(b)).map(nome))];
+  return `<p class="nota">Carrega numa fração para ver os pagamentos, emendar ou passar recibo.</p>` + grupos.map(g => {
+    const dela = l.filter(m=>nome(m)===g);
+    return `<details data-lista="e-${esc(g)}" ${abertos["e-"+g]?"open":""} style="border-bottom:1px solid var(--linha)"><summary style="cursor:pointer;padding:10px 0"><b>${esc(g)}</b> — ${eur(dela.reduce((t,m)=>t+cent(m.valor),0)/100)}</summary>${listaAdmin(true, m=>nome(m)===g)}</details>`;
+  }).join("");
+}
+function despesas(doAno, porCat){
+  if(!doAno.length) return `<p class="nota">Ainda não há despesas registadas.</p>`;
+  const meses = c => [...new Set(doAno.filter(d=>(d.categoria||"Por classificar")===c && d.mes).map(d=>d.mes))].sort().map(nomeDoMes).join(", ");
+  const notas = c => [...new Set(doAno.filter(d=>(d.categoria||"Por classificar")===c && d.nota).map(d=>d.nota))].join("; ");
+  return `<table><tr><th>O que é</th><th>Meses</th><th class="n">Total</th></tr>${Object.entries(porCat).map(([c,v])=>`<tr><td>${esc(c)}${notas(c) ? `<div class="nota">${esc(notas(c))}</div>` : ""}</td><td>${esc(meses(c))}</td><td class="n">${eur(v/100)}</td></tr>`).join("")}
+    <tr><th>Total</th><th></th><th class="n">${eur(Object.values(porCat).reduce((a,b)=>a+b,0)/100)}</th></tr></table>
+  <details data-lista="despesas" ${abertos.despesas?"open":""}><summary style="cursor:pointer;padding:10px 0">Ver uma a uma${visao.papel==="admin"?" ou emendar":""} (${doAno.length})</summary>
+  ${visao.papel==="admin" ? listaAdmin(false) : `<div class="rolar"><table>${doAno.map(d=>`<tr><td>${dataPT(d.data)}</td><td>${esc(d.categoria||"Por classificar")}</td><td>${esc(nomeDoMes(d.mes))}</td><td>${esc(d.nota)}</td><td class="n">${eur(-d.valor)}</td></tr>`).join("")}</table></div>`}</details>`;
+}
+function historico(){
+  const l = visao.historico || [];
+  const dizer = m => `${m.categoria || "Por classificar"}${m.fracao ? " " + (visao.fracoes.find(f=>f.id===m.fracao)?.nome || "") : ""}, ${eur(Math.abs(m.valor))} de ${dataPT(m.data)}${m.mes ? " (" + nomeDoMes(m.mes) + ")" : ""}`;
+  return `<section>${fechado("historico", "Histórico de alterações", `
+    <p class="nota">Tudo o que foi registado, alterado ou apagado. Não dá para apagar daqui.</p>
+    ${l.length ? `<div class="rolar"><table>${l.map(h =>
+      `<tr><td>${esc(new Date(h.quando).toLocaleString("pt-PT"))}</td><td><b>${esc(h.acao)}</b></td><td>${
+        h.acao === "Alterado" ? `antes: ${esc(dizer(h.antes))}<br>depois: ${esc(dizer(h.depois))}` : esc(dizer(h.depois || h.antes))}</td></tr>`).join("")}</table></div>`
+    : `<p class="nota">Ainda não há nada.</p>`}`)}</section>`;
+}
+// Só o título à vista; o resto aparece quando se carrega nele.
+function fechado(chave, titulo, conteudo){
+  return `<details data-lista="${chave}" ${abertos[chave]?"open":""}><summary style="cursor:pointer"><h2 style="display:inline">${titulo}</h2></summary><div style="margin-top:10px">${conteudo}</div></details>`;
+}
+// O que ficou no fim de um ano é o que há no início do seguinte.
+function anoAAno(){
+  const l = visao.porAno || [];
+  const ultimo = Math.max(INICIO, hoje.getFullYear(), ...l.map(x=>x.ano));
+  let fica = cent(visao.saldoInicial), linhas = `<tr><td>${INICIO-1}</td><td></td><td></td><td></td><td class="n"><b>${eur(fica/100)}</b></td></tr>`;
+  for(let a=INICIO; a<=ultimo; a++){
+    const x = l.find(y=>y.ano===a) || {entrou:0, saiu:0}, havia = fica;
+    fica += cent(x.entrou) - cent(x.saiu);
+    linhas += `<tr><td>${a}</td><td class="n">${eur(havia/100)}</td><td class="n">${eur(x.entrou)}</td><td class="n">${eur(x.saiu)}</td><td class="n"><b>${eur(fica/100)}</b></td></tr>`;
+  }
+  return `<section>${fechado("sec-anos", "Dinheiro ano a ano", `<div class="rolar"><table><tr><th>Ano</th><th class="n">Havia no início</th><th class="n">Entrou</th><th class="n">Saiu</th><th class="n">Ficou no fim</th></tr>${linhas}</table></div>`)}</section>`;
+}
+const porTratar = () => estado.movimentos.filter(m => !m.categoria);
+
+// Sugere a fração a partir do texto do banco. Se houver dúvida, não sugere.
+const limpar = s => String(s).normalize("NFD").replace(/[\u0300-\u036f]/g,"").toLowerCase().replace(/[.ºª°]/g," ").replace(/\s+/g," ");
+function sugerir(descricao){
+  const d = " " + limpar(descricao) + " ";
+  const achadas = estado.fracoes.filter(f => {
+    if(f.id === "talho" && /\btalho\b/.test(d)) return true;
+    if(f.id === "cafe" && /\bcafe\b/.test(d)) return true;
+    const x = f.id.match(/^(\d)([de])$/);
+    if(x){
+      const lado = x[2]==="d" ? "(d|dt|dto|dta|direito|direita)" : "(e|esq|esquerdo|esquerda)";
+      if(new RegExp(`\\b${x[1]} ?(o )?(andar )?${lado}\\b`).test(d)) return true;
+    }
+    // com dois proprietários, basta aparecer o nome de um
+    return (f.titular || "").split(/,| e /).map(n=>limpar(n).trim()).some(n => n.length > 2 && d.includes(n));
+  });
+  return achadas.length === 1 ? achadas[0].id : "";
+}
+
+function escolha(m){
+  const sug = m.valor > 0 ? (m.fracao || sugerir(m.descricao)) : "";
+  const atual = m.categoria === "Quota" ? "q:"+m.fracao : m.categoria ? "c:"+m.categoria : sug ? "q:"+sug : "";
+  const op = (v,t) => `<option value="${esc(v)}" ${v===atual?"selected":""}>${esc(t)}</option>`;
+  return `<select data-escolha="${esc(m.id)}">${op("","— escolher —")}${m.valor>0
+    ? estado.fracoes.map(f=>op("q:"+f.id,"Quota · "+f.nome)).join("")+op("c:Outra receita","Outra receita")
+    : CATEGORIAS.map(c=>op("c:"+c,c)).join("")}</select>`;
+}
+function tabelaMovs(lista){
+  return `<div class="rolar"><table><tr><th>Data</th><th>Texto do banco (só tu vês)</th><th class="n">Valor</th><th>O que é</th><th>Nota visível a todos</th><th></th></tr>
+  ${lista.map(m=>`<tr data-id="${esc(m.id)}"><td>${dataPT(m.data)}</td><td>${esc(m.descricao)}</td>
+    <td class="n ${m.valor<0?"falta":"pago"}">${eur(m.valor)}</td><td>${escolha(m)}</td>
+    <td><input data-nota value="${esc(m.nota)}" aria-label="Nota"></td>
+    <td><button data-guardar>Guardar</button> <button data-apagar aria-label="Apagar movimento">Apagar</button></td></tr>`).join("")}</table></div>`;
+}
+function tratar(){
+  const l = porTratar();
+  return registar() + `<section><h2>Do extrato, por tratar</h2>${l.length
+    ? `<p class="nota">Confirma o que é cada movimento. Quando a app reconhece a fração, já vem escolhida, mas só conta depois de guardares.</p>
+       <div class="linha"><button class="p" id="confirmarTudo">Guardar todos os que têm escolha</button></div>${tabelaMovs(l)}`
+    : `<p class="nota">Não há movimentos do extrato à espera.</p>`}</section>`;
+}
+// Um só quadro, usado em "Por tratar" e em "Movimentos".
+function registar(){
+  return `<section>${fechado("sec-registar", "Escrever uma despesa ou entrada", `
+    <p class="nota">Para o que pagas ou recebes em dinheiro ou cheque. O que vem no extrato do banco não se escreve aqui, para não contar duas vezes.</p>
+    <form id="novo" class="linha">
+      <label>O que é <select name="tipo" required><option value="">— escolher —</option>
+        <optgroup label="Despesa">${CATEGORIAS.map(c=>`<option value="c:${c}">${c}</option>`).join("")}</optgroup>
+        <optgroup label="Entrada">${estado.fracoes.map(f=>`<option value="q:${f.id}">Quota · ${esc(f.nome)}</option>`).join("")}<option value="c:Outra receita">Outra receita</option></optgroup>
+      </select></label>
+      <label>Valor total (€) <input name="valor" required inputmode="decimal" size="8"></label>
+      <label>Data <input type="date" name="data" required value="${new Date().toLocaleDateString("sv")}" min="${INICIO}-01-01"></label>
+      <label>Mês a que se refere <select name="mes">${opcoesMes("")}</select></label>
+      <label>Até (só despesas de vários meses) <select name="ate">${opcoesMes("")}</select></label>
+      <label>O que foi feito (todos veem) <input name="nota" size="28" placeholder="Ex.: arranjo do telhado"></label>
+      <button class="p">Guardar</button>
+    </form>`)}${aviso ? `<p class="pago" role="status">${esc(aviso)}</p>` : ""}</section>`;
+}
+function movimentos(){
+  return registar() + `
+  <section><h2>Todos os movimentos</h2>${estado.movimentos.length ? tabelaMovs([...estado.movimentos].sort((a,b)=>b.data.localeCompare(a.data))) : `<p class="nota">Ainda não há movimentos.</p>`}</section>`;
+}
+
+function importar(){
+  let previa = "";
+  if(importacao){
+    const {linhas, col} = importacao, cab = linhas[col.cab];
+    const sel = (k,t,opcional) => `<label>${t} <select data-col="${k}">${opcional?`<option value="-1">—</option>`:""}${cab.map((c,i)=>`<option value="${i}" ${i===col[k]?"selected":""}>${esc(c||"Coluna "+(i+1))}</option>`).join("")}</select></label>`;
+    const {novos, repetidos, antigos} = prepararImportacao();
+    previa = `<div class="linha">${sel("data","Data")}${sel("desc","Descrição")}${sel("valor","Valor",1)}${sel("deb","Débito",1)}${sel("cred","Crédito",1)}</div>
+      <p><b>${novos.length}</b> movimentos novos · ${repetidos} já estavam · ${antigos} anteriores a ${INICIO} ignorados</p>
+      <div class="rolar"><table>${novos.slice(0,10).map(m=>`<tr><td>${dataPT(m.data)}</td><td>${esc(m.descricao)}</td><td class="n">${eur(m.valor)}</td></tr>`).join("")}</table></div>
+      ${novos.length ? `<p class="nota">Vê se as datas e os valores batem certo com o banco (mostro os primeiros 10).</p><button class="p" id="confirmarImport">Importar ${novos.length}</button>` : ""}`;
+  }
+  return `<section><h2>Importar extrato do banco</h2>
+    <p>Escolhe o ficheiro Excel ou CSV que descarregaste do homebanking.</p>
+    <input type="file" id="ficheiro" accept=".csv,.txt,.xls,.xlsx">${previa}</section>`;
+}
+
+function definicoes(){
+  return `<section><h2>Quanto paga cada fração em ${ano}</h2><p class="nota">Só precisas de mexer aqui se a quota ou o proprietário mudarem. Depois carrega em Guardar.</p>
+    <div class="rolar"><table><tr><th>Fração</th><th>Quota por mês (€)</th><th>Nome do proprietário</th></tr>
+    ${estado.fracoes.map(f=>`<tr data-fr="${f.id}"><td>${esc(f.nome)}</td><td><input data-quota size="8" inputmode="decimal" value="${esc(String(quota(f,ano)||"").replace(".",","))}" aria-label="Quota de ${esc(f.nome)}"></td><td><input data-titular size="28" value="${esc(f.titular)}" aria-label="Proprietário de ${esc(f.nome)}"></td></tr>`).join("")}</table></div>
+    <div class="linha"><label>Dinheiro que havia na conta a 1 de janeiro de ${INICIO} (€) <input id="saldo0" size="10" inputmode="decimal" value="${esc(String(estado.saldoInicial).replace(".",","))}"></label></div>
+    <button class="p" id="guardarDef">Guardar</button></section>
+  ${online ? `<section><h2>Quem tem acesso</h2><p class="nota">Primeiro cria o utilizador no Supabase; depois diz aqui o que pode ver.</p>
+    <table>${estado.acessos.map(a=>`<tr><td>${esc(a.email)}</td><td>${esc(a.papel)}</td><td>${esc(estado.fracoes.find(f=>f.id===a.fracao)?.nome||"")}</td><td>${a.papel==="admin"?"":`<button data-tirar="${esc(a.email)}">Tirar acesso</button>`}</td></tr>`).join("")}</table>
+    <form id="acesso" class="linha"><input type="email" name="email" required placeholder="Email"><input type="hidden" name="papel" value="proprietario">
+    <select name="fracao">${estado.fracoes.map(f=>`<option value="${f.id}">${esc(f.nome)}</option>`).join("")}</select><button>Dar acesso</button></form></section>`
+  : ""}${mudarAdmin()}`;
+}
+function mudarAdmin(){
+  const c = estado.condominio || {};
+  if(online) return `<section><h2>Mudar de administrador</h2>
+    <p class="nota">Primeiro cria o utilizador da pessoa nova no Supabase. Depois de confirmares, deixas de poder alterar as contas.</p>
+    <form id="novoAdmin" class="linha"><label>Nome <input name="nome" required></label><label>Email <input type="email" name="email" required></label>
+    <button>Passar a administração</button></form></section>`;
+  return `<section><h2>Mudar de administrador</h2>
+    <p><b>Quem sai:</b> escreve o nome de quem entra e guarda a cópia. Envia esse ficheiro à pessoa nova.</p>
+    <form id="passar" class="linha"><label>Nome do novo administrador <input name="nome" value="${esc(c.administrador)}" required></label><button class="p">Guardar cópia de tudo</button></form>
+    <p><b>Quem entra:</b> escolhe aqui o ficheiro que recebeste.</p>
+    <input type="file" id="copia" accept=".json" aria-label="Abrir cópia">
+    ${copiaLida ? `<p>A cópia tem ${copiaLida.movimentos.length} movimentos; o administrador é ${esc(copiaLida.condominio.administrador) || "desconhecido"}. <b>Substitui tudo o que está neste computador.</b></p>
+    <button class="p" id="usarCopia">Usar esta cópia</button>` : ""}
+    ${aviso ? `<p class="pago" role="status">${esc(aviso)}</p>` : ""}</section>`;
+}
+// Só se aceita o que a app conhece, porque o ficheiro vem de fora.
+function lerCopia(texto){
+  const d = JSON.parse(texto);
+  if(!d || !Array.isArray(d.fracoes) || !Array.isArray(d.movimentos)) throw new Error("não é uma cópia desta app");
+  const t = v => String(v ?? ""), e = vazio();
+  e.saldoInicial = Number(d.saldoInicial) || 0;
+  e.condominio = {nome:t(d.condominio?.nome), nif:t(d.condominio?.nif), administrador:t(d.condominio?.administrador)};
+  e.fracoes.forEach(f => {
+    const o = d.fracoes.find(x=>x.id===f.id); if(!o) return;
+    f.titular = t(o.titular);
+    f.quotas = Object.fromEntries(Object.entries(o.quotas||{}).filter(([a,v])=>/^\d{4}$/.test(a) && Number(v)>=0).map(([a,v])=>[a,Number(v)]));
+  });
+  e.movimentos = d.movimentos.map(m => {
+    if(!/^\d{4}-\d{2}-\d{2}$/.test(m.data) || !Number.isFinite(Number(m.valor))) throw new Error("há um movimento estragado na cópia");
+    return {id:t(m.id)||novoId(), data:m.data, valor:Number(m.valor), descricao:t(m.descricao), nota:t(m.nota), categoria:t(m.categoria),
+      fracao:e.fracoes.some(f=>f.id===m.fracao) ? m.fracao : null, chave:t(m.chave)||novoId(),
+      ...(/^\d{4}-\d{2}$/.test(m.mes) ? {mes:m.mes} : {}), ...(Number(m.recibo)>0 ? {recibo:Number(m.recibo)} : {})};
+  });
+  const h = m => m && {data:t(m.data), valor:Number(m.valor)||0, categoria:t(m.categoria), fracao:m.fracao, mes:/^\d{4}-\d{2}$/.test(m.mes) ? m.mes : null};
+  e.historico = (Array.isArray(d.historico) ? d.historico : []).map(x => ({quando:t(x.quando), acao:t(x.acao), antes:h(x.antes), depois:h(x.depois)}))
+    .filter(x => x.antes || x.depois);
+  return e;
+}
+
+/* ---------- importação ---------- */
+function lerNumero(v){
+  if(typeof v === "number") return v;
+  let s = String(v ?? "").replace(/[^\d,.\-+()]/g,"");
+  if(!/\d/.test(s)) return NaN;
+  const neg = /^\(.*\)$/.test(s) || s.includes("-");
+  s = s.replace(/[()+\-]/g,"");
+  const i = Math.max(s.lastIndexOf(","), s.lastIndexOf("."));
+  // O último separador só é decimal se tiver 1 ou 2 algarismos a seguir.
+  s = i >= 0 && s.length-i-1 <= 2 ? s.slice(0,i).replace(/[.,]/g,"")+"."+s.slice(i+1) : s.replace(/[.,]/g,"");
+  return neg ? -Number(s) : Number(s);
+}
+function lerData(v){
+  if(v instanceof Date){ const d = new Date(v.getTime()+12*3600e3); return d.toLocaleDateString("sv"); }
+  const s = String(v ?? "").trim();
+  let a,m,d, x;
+  if((x = s.match(/^(\d{4})[-\/.](\d{1,2})[-\/.](\d{1,2})/))) [,a,m,d] = x;
+  else if((x = s.match(/^(\d{1,2})[-\/.](\d{1,2})[-\/.](\d{4}|\d{2})/))) [,d,m,a] = x;
+  else return "";
+  a = +a < 100 ? 2000 + +a : +a;
+  if(+m < 1 || +m > 12 || +d < 1 || +d > 31) return "";
+  return `${a}-${String(+m).padStart(2,"0")}-${String(+d).padStart(2,"0")}`;
+}
+function lerCSV(texto){
+  const amostra = texto.split(/\r?\n/).slice(0,30).join("\n");
+  const sep = [";","\t",","].map(c=>[c, amostra.split(c).length]).sort((a,b)=>b[1]-a[1])[0][0];
+  const linhas = []; let campo = "", linha = [], aspas = false;
+  for(let i=0;i<texto.length;i++){
+    const c = texto[i];
+    if(aspas){ if(c === '"'){ if(texto[i+1] === '"'){ campo+='"'; i++; } else aspas = false; } else campo += c; }
+    else if(c === '"' && !campo) aspas = true;
+    else if(c === sep){ linha.push(campo.trim()); campo = ""; }
+    else if(c === "\n"){ linha.push(campo.trim()); linhas.push(linha); linha = []; campo = ""; }
+    else if(c !== "\r") campo += c;
+  }
+  if(campo || linha.length){ linha.push(campo.trim()); linhas.push(linha); }
+  return linhas;
+}
+function detetarColunas(linhas){
+  const achar = (l, re) => l.findIndex(c => re.test(limpar(c ?? "")));
+  const cab = linhas.findIndex(l => achar(l,/\bdata\b/) >= 0 && achar(l,/descri|movimento|montante|valor|importancia|debito|credito/) >= 0
+    && l.filter(Boolean).length >= 3);
+  if(cab < 0) return null;
+  const l = linhas[cab];
+  const col = { cab, data: achar(l,/data.*(mov|lanc|oper)/), desc: achar(l,/descri/),
+    valor: achar(l,/^(montante|importancia|valor)(?!.*data)/), deb: achar(l,/^debito/), cred: achar(l,/^credito/) };
+  if(col.data < 0) col.data = achar(l,/\bdata\b/);
+  if(col.desc < 0) col.desc = Math.max(0, achar(l,/movimento(?!.*data)|historico|detalhe/));
+  if(col.deb >= 0 && col.cred >= 0) col.valor = -1;
+  return col;
+}
+function prepararImportacao(){
+  const {linhas, col} = importacao;
+  const vistos = {}, existentes = new Set(estado.movimentos.map(m=>m.chave));
+  const novos = []; let repetidos = 0, antigos = 0;
+  for(const l of linhas.slice(col.cab+1)){
+    const data = lerData(l[col.data]);
+    let valor = col.valor >= 0 ? lerNumero(l[col.valor]) : NaN;
+    if(Number.isNaN(valor)){
+      const d = col.deb >= 0 ? lerNumero(l[col.deb]) : NaN, c = col.cred >= 0 ? lerNumero(l[col.cred]) : NaN;
+      if(!Number.isNaN(c) && c) valor = Math.abs(c); else if(!Number.isNaN(d) && d) valor = -Math.abs(d);
+    }
+    if(!data || Number.isNaN(valor) || !valor) continue;
+    if(data < INICIO+"-01-01"){ antigos++; continue; }
+    const descricao = String(l[col.desc] ?? "").trim();
+    const base = `${data}|${cent(valor)}|${limpar(descricao).trim()}`;
+    vistos[base] = (vistos[base]||0) + 1;   // duas transferências iguais no mesmo dia contam as duas
+    const chave = `${base}|${vistos[base]}`;
+    if(existentes.has(chave)){ repetidos++; continue; }
+    novos.push({data, valor:cent(valor)/100, descricao, nota:"", categoria:"", fracao:null, chave});
+  }
+  return {novos, repetidos, antigos};
+}
+async function abrirFicheiro(f){
+  const buf = await f.arrayBuffer();
+  const ini = new Uint8Array(buf.slice(0,4));
+  const excel = (ini[0]===0x50 && ini[1]===0x4B) || (ini[0]===0xD0 && ini[1]===0xCF);
+  let linhas;
+  if(excel){
+    if(!window.XLSX) await carregarScript("https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js");
+    const wb = XLSX.read(buf, {cellDates:true});
+    linhas = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], {header:1, raw:true, defval:""});
+  } else {
+    let t;
+    try { t = new TextDecoder("utf-8",{fatal:true}).decode(buf); }
+    catch { t = new TextDecoder("windows-1252").decode(buf); }
+    linhas = lerCSV(t);
+  }
+  const col = detetarColunas(linhas);
+  if(!col) throw new Error("não encontrei as colunas de data e valor neste ficheiro");
+  importacao = {linhas, col};
+}
+function carregarScript(src){
+  return new Promise((ok,no) => { const s = document.createElement("script"); s.src = src; s.onload = ok;
+    s.onerror = () => no(new Error("sem ligação à internet")); document.head.append(s); });
+}
+
+/* ---------- ações ---------- */
+const novoId = () => crypto.randomUUID ? crypto.randomUUID() : String(Date.now())+Math.random().toString(16).slice(2);
+const essencial = m => m && {data:m.data, valor:m.valor, categoria:m.categoria, fracao:m.fracao, mes:m.mes||null};
+function anotar(acao, antes, depois){
+  (estado.historico ||= []).push({quando:new Date().toISOString(), acao, antes:essencial(antes)||null, depois:essencial(depois)||null});
+}
+async function juntar(movs){
+  if(online){ ok(await sb.from("movimentos").insert(movs)); }
+  else movs.forEach(m => { estado.movimentos.push({id:novoId(), ...m}); anotar("Registado", null, m); });
+}
+async function apagar(id){
+  if(online){ ok(await sb.from("movimentos").delete().eq("id",id)); return; }
+  anotar("Apagado", estado.movimentos.find(m=>m.id===id), null);
+  estado.movimentos = estado.movimentos.filter(m=>m.id!==id);
+}
+function marcarMes(id, m){
+  const f = visao.fracoes.find(x=>x.id===id), mes = chaveMes(ano,m), nome = `${f.nome}, ${MESES[m]} ${ano}`;
+  const meus = estado.movimentos.filter(x => x.fracao===id && x.mes===mes && x.descricao==="Marcado à mão");
+  if(meus.length){
+    aviso = `Desfeito: ${nome}.`;
+    return gravar(async () => {
+      for(const x of meus) await apagar(x.id);
+    });
+  }
+  if(situacao(f,ano).meses[m] === "pago"){
+    aviso = `${nome} já está pago por um movimento registado. Para o mudar, vai a Movimentos.`;
+    return desenhar();
+  }
+  const valor = (cent(quota(f,ano)) - Math.min(cent((f.meses||{})[mes]), cent(quota(f,ano))))/100;
+  aviso = `Marcado como pago: ${nome}, ${eur(valor)}. Se esse dinheiro também vier no extrato, não o registes outra vez.`;
+  gravar(() => juntar([{data:new Date().toLocaleDateString("sv"), valor, descricao:"Marcado à mão", nota:"", categoria:"Quota", fracao:id, mes, chave:"manual|"+novoId()}]));
+}
+function lerLinha(tr){
+  const v = tr.querySelector("[data-escolha]").value;
+  const ref = tr.querySelector("[data-ref]");
+  return { nota: tr.querySelector("[data-nota]").value.trim(), ...(ref ? {mes: ref.value || null} : {}),
+    categoria: v.startsWith("q:") ? "Quota" : v.slice(2), fracao: v.startsWith("q:") ? v.slice(2) : null };
+}
+async function alterar(id, dados){
+  const antes = estado.movimentos.find(m=>m.id===id);
+  if(antes.mes && antes.categoria === "Quota" && "fracao" in dados && (dados.fracao !== antes.fracao || dados.categoria !== antes.categoria)) dados = {...dados, mes:null};
+  if(online) ok(await sb.from("movimentos").update(dados).eq("id",id));
+  else {
+    const m = estado.movimentos.find(m=>m.id===id), velho = {...m};
+    Object.assign(m, dados);
+    if(JSON.stringify(essencial(velho)) !== JSON.stringify(essencial(m))) anotar("Alterado", velho, m);
+  }
+}
+
+document.addEventListener("click", async ev => {
+  const b = ev.target.closest("button"); if(!b) return;
+  const tr = b.closest("tr");
+  const idLinha = tr && (tr.dataset.id || tr.dataset.mov);
+  if(b.dataset.sep){ aviso = ""; separador = b.dataset.sep; importacao = null; desenhar(); }
+  else if(b.id === "imprimir") print();
+  else if(b.dataset.mes !== undefined) marcarMes(b.dataset.fracao, +b.dataset.mes);
+  else if(b.hasAttribute("data-guardar")) gravar(() => alterar(tr.dataset.id, lerLinha(tr)));
+  else if(b.hasAttribute("data-apagar")){
+    if(b.dataset.certeza !== "1"){ b.dataset.certeza = "1"; b.textContent = "Apagar mesmo?"; }
+    else gravar(() => apagar(idLinha));
+  }
+  else if(b.hasAttribute("data-recibo")){
+    const m = estado.movimentos.find(x=>x.id===idLinha);
+    reciboDe = m.id; separador = "recibo"; aviso = "";
+    forma = m.descricao === "Escrito à mão" || m.descricao === "Marcado à mão" ? "Dinheiro" : "Transferência bancária";
+    // o número fica gravado: o mesmo pagamento tem sempre o mesmo recibo
+    const n = m.recibo || 1 + Math.max(0, ...estado.movimentos.map(x=>x.recibo||0));
+    if(m.recibo) desenhar(); else gravar(() => alterar(m.id, {recibo:n}));
+    window.scrollTo(0,0);
+  }
+  else if(b.hasAttribute("data-emendar")){
+    const data = tr.querySelector("[data-data]").value, v = Math.abs(lerNumero(tr.querySelector("[data-valor]").value));
+    if(!data || !v) return alert("Falta a data ou o valor.");
+    const sinal = estado.movimentos.find(m=>m.id===idLinha).valor < 0 ? -1 : 1;
+    const dados = { data, valor:sinal*v, ...lerLinha(tr) };
+    aviso = `Emendado: ${dados.categoria||"Por classificar"}, ${eur(v)}.`;
+    // a confirmação aparece no próprio botão, onde a pessoa está a olhar
+    gravar(() => alterar(idLinha, dados)).then(() => {
+      const x = document.querySelector(`tr[data-mov="${CSS.escape(idLinha)}"] [data-emendar]`);
+      if(x) x.textContent = "Guardado ✔";
+    });
+  }
+  else if(b.id === "confirmarTudo"){
+    const linhas = [...document.querySelectorAll("tr[data-id]")].map(t=>[t.dataset.id, lerLinha(t)]).filter(([,d])=>d.categoria);
+    gravar(async () => { for(const [id,d] of linhas) await alterar(id,d); });
+  }
+  else if(b.id === "confirmarImport"){
+    const {novos} = prepararImportacao(); importacao = null; separador = "tratar";
+    gravar(() => juntar(novos));
+  }
+  else if(b.id === "guardarDef"){
+    const linhas = [...document.querySelectorAll("tr[data-fr]")].map(t => ({
+      id:t.dataset.fr, q:t.querySelector("[data-quota]").value.trim(), titular:t.querySelector("[data-titular]").value.trim() }));
+    const saldo = lerNumero($("#saldo0").value || "0");
+    if(Number.isNaN(saldo) || linhas.some(l => l.q && !(lerNumero(l.q) >= 0))) return alert("Há um valor que não consigo ler.");
+    gravar(async () => {
+      for(const l of linhas){
+        const f = estado.fracoes.find(x=>x.id===l.id), quotas = {...f.quotas};
+        if(l.q) quotas[ano] = lerNumero(l.q); else delete quotas[ano];
+        if(online) ok(await sb.from("fracoes").update({quotas, titular:l.titular}).eq("id",l.id));
+        else Object.assign(f, {quotas, titular:l.titular});
+      }
+      if(online) ok(await sb.from("config").update({saldo_inicial:saldo}).eq("id",1));
+      else estado.saldoInicial = saldo;
+    });
+  }
+  else if(b.dataset.tirar){
+    if(confirm("Tirar o acesso a "+b.dataset.tirar+"?")) gravar(async () => ok(await sb.from("acessos").delete().eq("email",b.dataset.tirar)));
+  }
+  else if(b.id === "usarCopia"){
+    const nova = copiaLida; copiaLida = null; aviso = "Cópia carregada.";
+    gravar(async () => { estado = nova; });
+  }
+  else if(b.id === "sair"){ await sb.auth.signOut(); location.reload(); }
+  else if(b.id === "senha"){
+    const p = prompt("Nova palavra-passe (pelo menos 8 caracteres):"); if(!p) return;
+    const {error} = await sb.auth.updateUser({password:p});
+    alert(error ? "Não foi possível: "+error.message : "Palavra-passe mudada.");
+  }
+});
+
+document.addEventListener("change", async ev => {
+  const t = ev.target;
+  if(t.id === "ano"){ ano = +t.value; desenhar(); }
+  else if(t.id === "verComo"){ verComo = t.value; separador = "resumo"; await carregar(); desenhar(); }
+  else if(t.id === "forma"){ forma = t.value; desenhar(); }
+  else if(t.id === "copia" && t.files[0]){
+    try { copiaLida = lerCopia(await t.files[0].text()); aviso = ""; desenhar(); }
+    catch(e){ alert("Não consegui abrir a cópia: " + e.message); }
+  }
+  else if(t.dataset.col){ importacao.col[t.dataset.col] = +t.value; desenhar(); }
+  else if(t.id === "ficheiro" && t.files[0]){
+    try { await abrirFicheiro(t.files[0]); desenhar(); }
+    catch(e){ alert("Não consegui ler o ficheiro: " + e.message); }
+  }
+});
+
+// O recibo preenche-se enquanto se escreve, e no modo de experiência fica logo guardado.
+document.addEventListener("input", ev => {
+  const form = ev.target.closest("#dadosCond"); if(!form) return;
+  const d = Object.fromEntries(new FormData(form));
+  estado.condominio = {...estado.condominio, nome:d.nome, nif:d.nif, administrador:d.administrador};
+  estado.fracoes.find(x => x.id === estado.movimentos.find(m=>m.id===reciboDe).fracao).titular = d.titular;
+  if(!online) guardarLocal();
+  const t = document.createElement("div"); t.innerHTML = recibo();
+  $(".recibo").replaceWith(t.querySelector(".recibo"));
+});
+
+document.addEventListener("toggle", ev => { if(ev.target.dataset.lista) abertos[ev.target.dataset.lista] = ev.target.open; }, true);
+
+// O botão só passa a "Guardar" quando se muda alguma coisa nessa linha.
+function porGuardar(ev){
+  const x = ev.target.closest("tr[data-mov]")?.querySelector("[data-emendar]");
+  if(x){ x.disabled = false; x.textContent = "Guardar"; }
+}
+document.addEventListener("input", porGuardar);
+document.addEventListener("change", porGuardar);
+
+document.addEventListener("submit", async ev => {
+  ev.preventDefault();
+  const d = Object.fromEntries(new FormData(ev.target));
+  if(ev.target.id === "novo"){
+    const v = Math.abs(lerNumero(d.valor)); if(!v) return alert("Não consigo ler o valor.");
+    const quota = d.tipo.startsWith("q:"), categoria = quota ? "Quota" : d.tipo.slice(2);
+    const sinal = CATEGORIAS.includes(categoria) ? -1 : 1;
+    // uma despesa de vários meses é repartida em partes iguais, uma por mês
+    const meses = [];
+    const de = d.mes || d.ate, ate = sinal < 0 && d.ate ? d.ate : de;
+    if(de){
+      if(ate < de) return alert("O mês em Até tem de ser depois do primeiro.");
+      for(let [a,m] = de.split("-").map(Number); chaveMes(a,m-1) <= ate; m === 12 ? (a++, m=1) : m++) meses.push(chaveMes(a,m-1));
+    } else meses.push("");
+    const total = cent(v), parte = Math.floor(total / meses.length);
+    aviso = `Guardado: ${categoria}, ${eur(v)}${meses.length > 1 ? `, repartido por ${meses.length} meses` : ""}.`;
+    gravar(() => juntar(meses.map((mes,k) => ({data:d.data, valor:sinal*(k === meses.length-1 ? total-parte*k : parte)/100, descricao:"Escrito à mão", nota:d.nota.trim(), categoria, fracao:quota ? d.tipo.slice(2) : null, chave:"manual|"+novoId(), ...(mes ? {mes} : {})}))));
+  } else if(ev.target.id === "dadosCond"){
+    const dados = {nome:d.nome.trim(), nif:d.nif.trim(), administrador:d.administrador.trim()};
+    gravar(async () => {
+      const id = estado.movimentos.find(m=>m.id===reciboDe).fracao, titular = d.titular.trim();
+      if(online){
+        ok(await sb.from("config").update(dados).eq("id",1));
+        ok(await sb.from("fracoes").update({titular}).eq("id",id));
+      } else { estado.condominio = dados; estado.fracoes.find(f=>f.id===id).titular = titular; }
+    });
+  } else if(ev.target.id === "passar"){
+    estado.condominio = {...estado.condominio, administrador:d.nome.trim()};
+    guardarLocal();
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([JSON.stringify(estado)], {type:"application/json"}));
+    a.download = `condominio-copia-${new Date().toLocaleDateString("sv")}.json`;
+    a.click();
+    aviso = "Cópia guardada na pasta Transferências. Envia-a ao novo administrador."; desenhar();
+  } else if(ev.target.id === "novoAdmin"){
+    const email = d.email.trim().toLowerCase(), eu = (await sb.auth.getUser()).data.user.email.toLowerCase();
+    if(email === eu) return alert("Esse é o teu email.");
+    if(!confirm(`Passar a administração a ${email}? Deixas de poder alterar as contas.`)) return;
+    const minha = estado.acessos.find(a=>a.email===eu)?.fracao;
+    try {
+      ok(await sb.from("config").update({administrador:d.nome.trim()}).eq("id",1));
+      ok(await sb.from("acessos").upsert({email, papel:"admin"}));
+      // por último, porque depois disto já não há permissão para mais nada
+      if(minha) ok(await sb.from("acessos").update({papel:"proprietario"}).eq("email",eu));
+      else ok(await sb.from("acessos").delete().eq("email",eu));
+      location.reload();
+    } catch(e){ alert("Não foi possível: " + e.message); }
+  } else if(ev.target.id === "acesso"){
+    gravar(async () => ok(await sb.from("acessos").upsert({email:d.email.trim().toLowerCase(), papel:d.papel, fracao:d.fracao})));
+  } else if(ev.target.id === "entrar"){
+    const {error} = await sb.auth.signInWithPassword({email:d.email, password:d.senha});
+    if(error) return alert("Email ou palavra-passe errados.");
+    await carregar(); desenhar();
+  }
+});
+
+(async () => {
+  try {
+    if(online){
+      await carregarScript("https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2");
+      sb = supabase.createClient(CONFIG.url, CONFIG.chave);
+      const {data} = await sb.auth.getSession();
+      if(!data.session){
+        $("#app").innerHTML = `<section><h2>Entrar</h2><form id="entrar" class="linha"><input type="email" name="email" required placeholder="Email" autocomplete="username"><input type="password" name="senha" required placeholder="Palavra-passe" autocomplete="current-password"><button class="p">Entrar</button></form></section>`;
+        return;
+      }
+    }
+    await carregar(); desenhar();
+  } catch(e){ $("#app").textContent = "Não foi possível abrir: " + e.message; }
+})();
+</script>
+</body>
+</html>
